@@ -124,7 +124,8 @@ if (isset($_GET["elastic"])) {
 				return false;
 			}
 
-			function attach(array $server, $username, $password) {
+			function attach(array $server, $username, #[\SensitiveParameter]
+$password) {
 				$this->url = ($server["scheme"] ?: "http") . "://" . urlencode($username) . ":" . urlencode($password)
 					. "@" . url_host($server["host"]) . ":" . ($server["port"] ?: 9200) . rtrim($server["path"], "/") // the path is used by a reverse proxy
 				;
@@ -217,7 +218,8 @@ jush.build_links2('elastic', 'https://www.elastic.co/docs/api/doc/elasticsearch/
 JS;
 		}
 
-		static function connect($server, $username, $password) {
+		static function connect($server, $username, #[\SensitiveParameter]
+$password) {
 			$connection = parent::connect($server, $username, $password); // servers accepting any password are refused by Adminer::login()
 			if (is_string($connection)) {
 				return $connection;
