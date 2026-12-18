@@ -12,7 +12,8 @@ if (isset($_GET["mongo"])) {
 			/** @var \MongoDB\Driver\Manager */ public $_link;
 			public $_db_name;
 
-			function attach(array $server, $username, $password) {
+			function attach(array $server, $username, #[\SensitiveParameter]
+$password) {
 				$options = array();
 				if ($username . $password != "") {
 					$options["username"] = $username;
@@ -515,7 +516,8 @@ if (isset($_GET["mongo"])) {
 			);
 		}
 
-		static function connect($server, $username, $password) {
+		static function connect($server, $username, #[\SensitiveParameter]
+$password) {
 			if ($server == "") {
 				$server = "localhost:27017";
 			}

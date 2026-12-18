@@ -120,7 +120,8 @@ if (isset($_GET["redis"])) {
 		public $extension = "socket";
 		private $fp;
 
-		function attach(array $server, $username, $password) {
+		function attach(array $server, $username, #[\SensitiveParameter]
+$password) {
 			$scheme = $server["scheme"];
 			$host = ($scheme ? "$scheme://" : "") . ($server["host"] ?: "127.0.0.1");
 			$port = intval($server["port"] ?: 6379);
