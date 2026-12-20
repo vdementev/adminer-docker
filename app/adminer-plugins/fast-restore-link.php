@@ -12,11 +12,31 @@
  * returns null, then Adminer's default navigation renders below. So we can
  * append our link without replacing the sidebar.
  *
+ * Also hooks `login($login, $password)`, which Adminer calls only after it has
+ * connected to the server with the session's credentials. restore.php trusts a
+ * server + user pair only if it was recorded here: $_SESSION['pwds'] is filled
+ * when a login form is POSTed, before anything is verified.
+ *
  * @author Vasilii Dementev
  * @license https://www.apache.org/licenses/LICENSE-2.0
  */
 class AdminerFastRestoreLink extends Adminer\Plugin
 {
+    /** Record a login Adminer just verified (MySQL/MariaDB and PostgreSQL only,
+     *  the engines restore.php can drive) as an HMAC of the password that worked,
+     *  so restore.php can tell that the password it is handed is that one. */
+    function login($login, $password)
+    {
+        if (in_array(\Adminer\DRIVER, array('server', 'pgsql'), true) && is_string($password)) {
+            if (!is_string($_SESSION['restore_key'] ?? null)) {
+                $_SESSION['restore_key'] = bin2hex(random_bytes(16));
+            }
+            $_SESSION['restore_logins'][\Adminer\DRIVER][\Adminer\SERVER][$login] =
+                hash_hmac('sha256', $password, $_SESSION['restore_key']);
+        }
+        return null;
+    }
+
     function navigation($missing)
     {
         // Hide the link on the login screen — no useful session data yet
