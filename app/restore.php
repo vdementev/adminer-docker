@@ -24,13 +24,30 @@
  *
  * Auth — relies on the user having an active Adminer session. Sessions are
  *   the same PHP session as Adminer because we session_start() the same way
- *   and the FastCGI script lives in the same PHP-FPM pool. If $_SESSION has
- *   no Adminer pwds entries, we bounce to Adminer's login page.
+ *   and the FastCGI script lives in the same PHP-FPM pool. The target of a
+ *   restore has to be a server + username pair that Adminer has logged in to
+ *   (AdminerFastRestoreLink::login() records it in the session only after the
+ *   connection succeeded; a login that was merely posted does not count) and the
+ *   posted password has to be the one that login used. The POST must carry
+ *   Adminer's CSRF token. No login → bounce to Adminer's login page; failed
+ *   attempts are throttled per client address.
  *
- * Routed at /adminer/restore.php via an Angie `location = …` override in
- * angie-base.conf — the existing prefix `location /adminer/` hardcodes
- * SCRIPT_FILENAME=/app/index.php, so we need an exact-match override that
- * remaps to /app/restore.php.
+ * Client hardening — anyone can point Adminer at a database server they run, so
+ *   the real boundary is that the clients can't be turned against the container,
+ *   whatever the target and the dump say:
+ *   - no user-supplied value is ever a bare argument: mysql gets one
+ *     --option=value token per value, psql gets PG* environment variables, and
+ *     both run with a fixed minimal environment and a private HOME;
+ *   - mysql runs with --sandbox (no \!, system, source, tee) and
+ *     --local-infile=0, and EDITOR/VISUAL point at /bin/false because the
+ *     sandbox still allows \e;
+ *   - psql runs with -X and gets the stream wrapped in \restrict / \unrestrict
+ *     with a random key;
+ *   - the password file and the dump live in a private 0700 directory that is
+ *     removed on every exit, including a client that went away.
+ *
+ * Routed at /restore.php next to Adminer's index.php (nginx: `location ~ \.php$`;
+ *   standalone: php -S), or under whatever prefix Adminer is served from.
  *
  * @author Vasilii Dementev
  * @license https://www.apache.org/licenses/LICENSE-2.0
@@ -38,27 +55,135 @@
 
 declare(strict_types=1);
 
-// Adminer's session uses the `adminer_sid` cookie name on cookie path
-// `/adminer/`. To read Adminer's $_SESSION we have to use the same name +
-// path BEFORE session_start(); otherwise PHP issues a fresh PHPSESSID
-// session under `/` and we see nothing.
+// Adminer's session uses the `adminer_sid` cookie, set on the path of the URL
+// Adminer is served from (`/` here; behind a prefix, X-Forwarded-Prefix + `/`).
+// To read Adminer's $_SESSION we have to use the same name and a cookie path
+// that does not shadow it BEFORE session_start().
+$cookiePath = (string)preg_replace('~\?.*~', '', (string)($_SERVER['REQUEST_URI'] ?? '/'));
+if (preg_match('~^/[-\w.]~', (string)($_SERVER['HTTP_X_FORWARDED_PREFIX'] ?? ''))) {
+    $cookiePath = $_SERVER['HTTP_X_FORWARDED_PREFIX'] . $cookiePath;
+}
+$cookiePath = strtr(substr($cookiePath, 0, (int)strrpos($cookiePath, '/') + 1), [';' => '%3B', ',' => '%2C']);
 session_name('adminer_sid');
 session_set_cookie_params([
-    'path'     => '/adminer/',
-    'secure'   => true,
+    'path'     => $cookiePath,
+    'secure'   => (!empty($_SERVER['HTTPS']) && strcasecmp((string)$_SERVER['HTTPS'], 'off') !== 0)
+        || filter_var(ini_get('session.cookie_secure'), FILTER_VALIDATE_BOOLEAN),
     'httponly' => true,
     'samesite' => 'Lax',
 ]);
-session_start();
 
-// Auth gate: require the user to have an active Adminer cookie. The database
-// credentials posted to this page are validated by the client binary on its
-// own (wrong → fail loudly), so this just stops random scanners from probing
-// the form.
+/**
+ * Is there a login that Adminer verified in this session (recorded by
+ * AdminerFastRestoreLink::login() after a successful connection) and still holds?
+ * $_SESSION['pwds'][driver][server][username] is an array while the login is
+ * live (null after a logout or a failed login); $verified[driver][server][username]
+ * is the HMAC of the password that connected.
+ *
+ * @param string[]|null $servers accepted spellings of the server, null = any
+ * @param string|null   $mac     HMAC of the posted password, null = any
+ */
+function hasLogin(array $pwds, array $verified, string $driver, ?array $servers = null, ?string $user = null, ?string $mac = null): bool
+{
+    foreach ((array)($verified[$driver] ?? []) as $server => $users) {
+        if ($servers !== null && !in_array((string)$server, $servers, true)) {
+            continue;
+        }
+        foreach ((array)$users as $name => $stored) {
+            if ($user !== null && (string)$name !== $user) {
+                continue;
+            }
+            if (!is_string($stored) || !is_array($pwds[$driver][$server][$name] ?? null)) {
+                continue;
+            }
+            if ($mac === null || hash_equals($stored, $mac)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Failed-login throttle: 10 failures per client address within 30 minutes block
+ * further restores. Adminer's own lockout lives in adminer.php, which this page
+ * does not load, so this is a small counter of the same shape in /tmp.
+ *
+ * @return bool true when the address is blocked (after counting a failure if asked)
+ */
+function throttled(string $ip, bool $fail = false): bool
+{
+    $fh = fopen('/tmp/adminer-restore-throttle', 'c+');
+    if ($fh === false || !flock($fh, LOCK_EX)) {
+        return true;
+    }
+    $now = time();
+    $all = json_decode((string)stream_get_contents($fh), true);
+    $all = is_array($all) ? array_filter($all, static fn($e) => is_array($e) && ($e[0] ?? 0) >= $now) : [];
+    $key = hash('sha256', $ip);
+    if ($fail) {
+        $all[$key] = [$all[$key][0] ?? $now + 1800, ($all[$key][1] ?? 0) + 1];
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, (string)json_encode($all));
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    return ($all[$key][1] ?? 0) >= 10;
+}
+
+/** Remove the private work directory (files only, one level). */
+function removeWorkDir(string $dir): void
+{
+    foreach ((array)scandir($dir) as $f) {
+        if ($f !== '.' && $f !== '..') {
+            @unlink("$dir/$f");
+        }
+    }
+    @rmdir($dir);
+}
+
+// Adminer's own CSRF token: the random half XORed with the session's token,
+// so verify_token() in Adminer accepts what this page issues and vice versa.
+function csrfToken(string $sessionToken): string
+{
+    $rand = substr(bin2hex(random_bytes(strlen($sessionToken))), 0, strlen($sessionToken));
+    return bin2hex($rand ^ $sessionToken) . ':' . $rand;
+}
+
+function csrfValid(string $sessionToken, string $posted): bool
+{
+    $parts = explode(':', $posted, 2);
+    if (count($parts) !== 2 || strlen($parts[1]) !== strlen($sessionToken)) {
+        return false;
+    }
+    return hash_equals(bin2hex($parts[1] ^ $sessionToken), $parts[0])
+        && in_array($_SERVER['HTTP_SEC_FETCH_SITE'] ?? '', ['', 'same-origin'], true);
+}
+
+// Auth gate: an authenticated Adminer session, not just a cookie. The cookie
+// is attacker-chosen, and $_SESSION['pwds'] is filled when a login is POSTed,
+// before Adminer has tried it; only $_SESSION['restore_logins'] says a
+// connection succeeded.
 if (empty($_COOKIE['adminer_sid'])) {
     header('Location: ./');
     exit;
 }
+session_start();
+$sessionToken = $_SESSION['token'] ?? null;
+$pwds = (array)($_SESSION['pwds'] ?? []);
+$verified = (array)($_SESSION['restore_logins'] ?? []);
+$loginKey = $_SESSION['restore_key'] ?? null;
+if (!is_string($sessionToken) || $sessionToken === '' || !is_string($loginKey) || $loginKey === ''
+    || !(hasLogin($pwds, $verified, 'server') || hasLogin($pwds, $verified, 'pgsql'))) {
+    session_abort();
+    header('Location: ./');
+    exit;
+}
+$formToken = csrfToken($sessionToken);
+// Do not hold the session lock for the length of a restore: other Adminer
+// tabs would hang until it is done.
+session_write_close();
 
 function h(string $s): string
 {
@@ -83,24 +208,59 @@ $engineName  = ($engine === 'pgsql' ? 'PostgreSQL' : 'MySQL');
 $clientName  = ($engine === 'pgsql' ? 'psql' : 'mysql');
 $defaultPort = ($engine === 'pgsql' ? 5432 : 3306);
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['dump']['tmp_name'])) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)($_POST['token'] ?? ''))) {
+    $msg = 'Invalid CSRF token. Reload this page and submit the form again.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['dump']['tmp_name'])) {
     $host = trim((string)($_POST['host']     ?? ''));
     $port = (int)         ($_POST['port']     ?? $defaultPort);
     $user = trim((string)($_POST['user']     ?? ''));
     $pass =      (string)($_POST['password'] ?? '');
     $db   = trim((string)($_POST['db']       ?? ''));
 
+    // Adminer names a server `host`, or `host:port` for a non-default port.
+    $servers = ["$host:$port"];
+    if ($port === $defaultPort) {
+        $servers[] = $host;
+    }
+
     if ($host === '' || $user === '' || $db === '') {
         $msg = 'Host, user, and database are required.';
+    } elseif (preg_match('~[\x00-\x1f\x7f]~', $host . $user . $db . $pass)) {
+        $msg = 'Control characters are not allowed in the target.';
+    } elseif ($host[0] === '-' || $user[0] === '-' || $db[0] === '-') {
+        $msg = 'Host, user, and database must not start with a dash.';
+    } elseif ($port < 1 || $port > 65535) {
+        $msg = 'Port must be between 1 and 65535.';
+    } elseif (throttled((string)($_SERVER['REMOTE_ADDR'] ?? ''))) {
+        http_response_code(429);
+        header('Retry-After: 1800');
+        $msg = 'Too many failed attempts. Try again in 30 minutes.';
+    } elseif (!hasLogin($pwds, $verified, $engine === 'pgsql' ? 'pgsql' : 'server', $servers, $user, hash_hmac('sha256', $pass, $loginKey))) {
+        throttled((string)($_SERVER['REMOTE_ADDR'] ?? ''), true);
+        $msg = "No Adminer login for $user on $host:$port with this password in this session. Log in to that server in Adminer first.";
     } elseif ($_FILES['dump']['error'] !== UPLOAD_ERR_OK) {
         $msg = sprintf('Upload error (code %d).', $_FILES['dump']['error']);
     } else {
-        // ---- Stage the upload to a path mysqldump can read ---------------
-        $staged = '/tmp/restore-' . bin2hex(random_bytes(8));
-        if (!move_uploaded_file($_FILES['dump']['tmp_name'], $staged)) {
+        // ---- Private work directory ----------------------------------------
+        // The password file and the staged dump live in a 0700 directory that
+        // goes away on every exit: a normal end, a fatal error, a client that
+        // disconnected (ignore_user_abort keeps the script running to the
+        // cleanup), a failed client.
+        ignore_user_abort(true);
+        $work = '/tmp/restore-' . bin2hex(random_bytes(8));
+        if (!mkdir($work, 0700)) {
+            $work = '';
+        } else {
+            register_shutdown_function(static function () use ($work) {
+                removeWorkDir($work);
+            });
+        }
+        // ---- Stage the upload to a path the clients can read ---------------
+        $staged = "$work/dump";
+        if ($work === '' || !move_uploaded_file($_FILES['dump']['tmp_name'], $staged)) {
             $msg = 'Could not stage upload (move_uploaded_file failed).';
         } else {
-            chmod($staged, 0644);
+            chmod($staged, 0600);
             $stagedSize = (int)filesize($staged);
 
             // ---- Detect compression by magic bytes ----------------------
@@ -119,59 +279,85 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['dump']['tmp_name'])
                 $fmt    = 'plain SQL';
             }
 
-            // ---- Credentials, kept out of argv --------------------------
-            // mysql reads them from a 0600 defaults file, psql from the
-            // environment; either way `/proc/<pid>/cmdline` stays clean.
-            $cnf = '';
-            $env = null;
+            // ---- Environment and credentials, kept out of argv ----------
+            // A fixed environment: nothing inherited from php-fpm, a private
+            // HOME (no ~/.psqlrc, ~/.my.cnf, ~/.postgresql), EDITOR/VISUAL that
+            // do nothing (mysql's --sandbox still allows \e). mysql reads the
+            // password from a 0600 defaults file, psql from PGPASSWORD; either
+            // way `/proc/<pid>/cmdline` stays clean. proc_open() replaces the
+            // environment wholesale, so PATH is spelled out for the shell.
+            $env = [
+                'PATH'   => '/usr/local/bin:/usr/bin:/bin',
+                'LANG'   => 'C.UTF-8',
+                'HOME'   => $work,
+                'TMPDIR' => $work,
+                'EDITOR' => '/bin/false',
+                'VISUAL' => '/bin/false',
+            ];
+            $cnf = "$work/client.cnf";
             if ($engine === 'mysql') {
-                $cnf = (string)tempnam('/tmp', 'restore-cnf-');
+                $fh = fopen($cnf, 'x');
                 chmod($cnf, 0600);
-                $pwEsc = '"' . addcslashes($pass, "\\\"") . '"';
-                file_put_contents($cnf, sprintf(
-                    "[client]\nhost = %s\nport = %d\nuser = %s\npassword = %s\n",
-                    $host, $port, $user, $pwEsc
-                ));
+                fwrite($fh, sprintf("[client]\npassword = %s\n", '"' . addcslashes($pass, "\\\"") . '"'));
+                fclose($fh);
             } else {
-                // proc_open() replaces the environment wholesale, so PATH has
-                // to be spelled out for the shell running the pipeline.
-                $env = [
+                $env += [
+                    'PGHOST'            => $host,
+                    'PGPORT'            => (string)$port,
+                    'PGUSER'            => $user,
+                    'PGDATABASE'        => $db,
                     'PGPASSWORD'        => $pass,
                     'PGCONNECT_TIMEOUT' => '30',
-                    'PATH'              => '/usr/local/bin:/usr/bin:/bin',
-                    'LANG'              => 'C.UTF-8',
                 ];
             }
-            // Be sure both temp files are cleaned up even on fatal errors.
-            register_shutdown_function(function () use ($cnf, $staged) {
-                if ($cnf !== '') {
-                    @unlink($cnf);
-                }
-                @unlink($staged);
-            });
 
             // ---- Build & run pipeline -----------------------------------
             if ($engine === 'mysql') {
+                // Every user-supplied value is a single --option=value token, so
+                // none of them can be read as another option. --defaults-extra-file
+                // has to stay the first option; --local-infile=0 (a server can ask
+                // the client for any local file) and --sandbox (the dump is
+                // untrusted: no \!, system, source, tee) come last so nothing
+                // before them can switch them off.
                 $cmd = sprintf(
-                    '%s < %s | /usr/bin/mysql --defaults-extra-file=%s --ssl-verify-server-cert=0 --default-character-set=utf8mb4 %s 2>&1',
+                    '%s < %s | /usr/bin/mysql --defaults-extra-file=%s %s %s %s %s --ssl-verify-server-cert=0 --default-character-set=utf8mb4 --local-infile=0 --sandbox 2>&1',
                     $decomp,
                     escapeshellarg($staged),
                     escapeshellarg($cnf),
-                    escapeshellarg($db)
+                    escapeshellarg('--host=' . $host),
+                    escapeshellarg('--port=' . $port),
+                    escapeshellarg('--user=' . $user),
+                    escapeshellarg('--database=' . $db)
                 );
             } else {
                 // ON_ERROR_STOP + single transaction: a failed restore rolls
                 // back instead of leaving the database half-written, and the
                 // exit code actually reflects it.
+                //
+                // The connection parameters are PG* variables, never a
+                // --dbname argument, which libpq would parse as a connection
+                // string (host=..., sslkeylogfile=...); PGDATABASE is taken
+                // literally. -X skips any psqlrc.
+                //
+                // The dump is untrusted, so psql runs it in restricted mode:
+                // `\restrict <random key>` first, `\unrestrict` last, and every
+                // other backslash command (\!, \copy, \o, ...) is refused.
+                // pg_dump 17.6+ writes its own \restrict line near the top and
+                // \unrestrict as the last statement; those would fail inside
+                // restricted mode (and \unrestrict with the dump's key is the way
+                // out), so sed drops exactly those two lines.
+                $key = bin2hex(random_bytes(16));
                 $cmd = sprintf(
-                    '%s < %s | /usr/bin/psql --host=%s --port=%d --username=%s --dbname=%s'
-                    . ' --no-password --quiet --single-transaction -v ON_ERROR_STOP=1',
+                    "{ printf '%%s\\n' %s; %s < %s | sed -e %s -e %s -e %s -e %s; printf '\\n%%s\\n' %s; }"
+                    . ' | /usr/bin/psql -X --no-password --quiet --single-transaction -v ON_ERROR_STOP=1',
+                    escapeshellarg('\\restrict ' . $key),
                     $decomp,
                     escapeshellarg($staged),
-                    escapeshellarg($host),
-                    $port,
-                    escapeshellarg($user),
-                    escapeshellarg($db)
+                    escapeshellarg('1,20{/^\\\\restrict [[:alnum:]]*$/d}'),
+                    escapeshellarg('$!N'),
+                    escapeshellarg('${/^\\\\unrestrict [[:alnum:]]*\\n\\{0,1\\}$/d}'),
+                    escapeshellarg('P;D'),
+                    escapeshellarg('\\unrestrict ' . $key)
                 );
             }
 
@@ -309,6 +495,7 @@ $prefill = function (string $key, string $fallback = '') {
     <input type="text" name="user" required value="<?= h($prefill('user', $engine === 'pgsql' ? 'postgres' : 'root')) ?>">
     <label>Password</label>
     <input type="password" name="password" autocomplete="off">
+    <input type="hidden" name="token" value="<?= h($formToken) ?>">
     <label>Database (must already exist)</label>
     <input type="text" name="db" required value="<?= h($prefill('db')) ?>">
   </fieldset>

@@ -115,7 +115,7 @@ STARTED=""
 start() {
     name="$1"; shift
     docker rm -f "$name" > /dev/null 2>&1 || true
-    docker run -d --name "$name" "$@" > /dev/null
+    docker run -d --name "$name" --label claude.adhoc=1 --health-interval 2s --health-timeout 30s "$@" > /dev/null
     STARTED="$STARTED $name"
     # If it never goes healthy the checks below will report the real failure.
     wait_healthy "$name" || true
@@ -127,10 +127,273 @@ cleanup() {
         # shellcheck disable=SC2086 # STARTED is a space-separated list of names
         docker rm -f $STARTED > /dev/null 2>&1 || true
     fi
+    if [ -n "${RESTORE_TMP:-}" ]; then
+        rm -rf "$RESTORE_TMP"
+    fi
 }
 trap cleanup EXIT
 
 cd "$(dirname "$0")"
+
+# Unique per run: other containers share the Docker host.
+P="adminer-test-$$"
+
+# ── Fast restore (restore.php) ──────────────────────────────────
+# The page pipes an uploaded dump into the mysql and psql clients, so it must refuse anyone without
+# an Adminer login and must not let the dump run client-side commands.
+RESTORE_PW=restore-test-pw
+db_ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
+# page_token HTML: the hidden CSRF token of restore.php's form.
+page_token() { sed -n "s/.*name=\"token\" value=\"\([^\"]*\)\".*/\1/p" | head -1; }
+# adminer_login BASE JAR DRIVER SERVER USER [PASSWORD]: log in to a database through Adminer's own login form and
+# follow the redirect that makes Adminer connect. adminer_login_pending is the same POST without following it:
+# Adminer stores the credentials in the session but never tries them.
+_adminer_login() {
+    tok=$(curl -s --max-time 30 -b "$2" -c "$2" "$1/" | sed -n "s/.*name='token' value='\([^']*\)'.*/\1/p" | head -1)
+    curl -s --max-time 60 -o /dev/null -b "$2" -c "$2" $7 \
+        --data-urlencode "auth[driver]=$3" --data-urlencode "auth[server]=$4" \
+        --data-urlencode "auth[username]=$5" --data-urlencode "auth[password]=$6" \
+        --data-urlencode "auth[db]=" --data-urlencode "token=$tok" "$1/"
+}
+adminer_login() { _adminer_login "$1" "$2" "$3" "$4" "$5" "${6:-$RESTORE_PW}" -L; }
+adminer_login_pending() { _adminer_login "$1" "$2" "$3" "$4" "$5" "${6:-$RESTORE_PW}" ""; }
+# restore_post BASE JAR ENGINE HOST PORT USER DB FILE TOKEN: the form POST, body on stdout. RPW overrides the
+# posted password, RMAX the curl timeout.
+restore_post() {
+    curl -s --max-time "${RMAX:-120}" -b "$2" -w '\nHTTP %{http_code} %{redirect_url}\n' \
+        --form-string "engine=$3" --form-string "host=$4" --form-string "port=$5" --form-string "user=$6" \
+        --form-string "password=${RPW:-$RESTORE_PW}" --form-string "db=$7" --form-string "token=$9" \
+        -F "dump=@$8" "$1/restore.php"
+}
+# fresh_token BASE JAR ENGINE: a CSRF token from the restore page as this session sees it.
+fresh_token() { curl -s --max-time 30 -b "$2" "$1/restore.php?engine=$3" | page_token; }
+# restore_dirs_gone ADM: no restore work directory is left in /tmp, within 30 s.
+restore_dirs_gone() {
+    for _ in $(seq 1 30); do
+        [ -z "$(docker exec "$1" sh -c 'ls -d /tmp/restore-* 2>/dev/null')" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+pg_count() { docker exec "$PG" psql -U postgres -d "${2:-restoredb}" -tAc "select count(*) from $1" 2>/dev/null; }
+my_count() { docker exec "$MY" mysql -uroot -p"$RESTORE_PW" "${2:-restoredb}" -N -e "select count(*) from $1" 2>/dev/null; }
+
+# shellcheck disable=SC2034 # out is read by the evals in check()
+test_restore() {
+    adm="$1"; base="$2"
+    RESTORE_ADM="$adm"; RESTORE_BASE="$base"
+    printf "\n${BOLD}restore.php: login, CSRF, client hardening, work files${NC}\n"
+    RT="$(mktemp -d "${TMPDIR:-/tmp}/lwa-adminer-restore-XXXXXX")"
+    RESTORE_TMP="$RT"
+    PG="$P-pg"; MY="$P-my"
+    start "$P-my" -e MYSQL_ROOT_PASSWORD="$RESTORE_PW" -e MYSQL_DATABASE=restoredb \
+        --health-cmd "mysqladmin ping -h 127.0.0.1 -p$RESTORE_PW" mysql:8.4
+    MYIP="$(db_ip "$MY")"
+    if [ "$DRIVERS" = all ]; then
+        start "$P-pg" -e POSTGRES_PASSWORD="$RESTORE_PW" -e POSTGRES_DB=restoredb \
+            --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d restoredb" postgres:19
+        PGIP="$(db_ip "$PG")"
+    fi
+
+    # What a dump with client-side commands in it looks like; every one of them would run as www-data.
+    printf '\\! echo pwned > /tmp/pwned\nSELECT 1;\n' > "$RT/evil-pg.sql"
+    printf 'SELECT 1;\n\\! echo pwned > /tmp/pwned\nsystem echo pwned > /tmp/pwned\n\\. /etc/passwd\nSELECT 2;\n' > "$RT/evil-my.sql"
+    printf 'CREATE TABLE evil_pg (a int);\n\\! echo pwned > /tmp/pwned\n' > "$RT/evil-pg-table.sql"
+    printf 'CREATE TABLE evil_my (a int);\nsystem echo pwned > /tmp/pwned\n' > "$RT/evil-my-table.sql"
+    printf 'CREATE TABLE csrf_pg (a int);\n' > "$RT/csrf-pg.sql"
+    printf 'CREATE TABLE csrf_my (a int);\n' > "$RT/csrf-my.sql"
+    printf 'CREATE TABLE ok_my (a int);\nINSERT INTO ok_my VALUES (1), (2);\n' > "$RT/ok-my.sql"
+    # pg_dump 17.6+ brackets its output in \restrict / \unrestrict, and writes data rows with COPY.
+    printf -- '--\n-- PostgreSQL database dump\n--\n\n\\restrict kT3sGvQ0wzX\n\nCREATE TABLE ok_pg (a int, b text);\nCOPY ok_pg (a, b) FROM stdin;\n1\tone\n2\tt\\\\wo\n\\.\n\n--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict kT3sGvQ0wzX\n\n' > "$RT/ok-pg.sql"
+    gzip -k "$RT/ok-pg.sql"
+
+    # (a) no login: a bare cookie, or a session that never logged in, is sent to the login page.
+    for engine in mysql pgsql; do
+        [ "$engine" = pgsql ] && [ "$DRIVERS" != all ] && continue
+        if [ "$engine" = pgsql ]; then h=$PGIP; port=5432; u=postgres; f=$RT/evil-pg-table.sql; else h=$MYIP; port=3306; u=root; f=$RT/evil-my-table.sql; fi
+        check "restore $engine: forged cookie is redirected, nothing runs" \
+            '[ "$(curl -s --max-time 60 -o /dev/null -b adminer_sid=forged -w "%{http_code}" -F engine='"$engine"' -F host='"$h"' -F port='"$port"' -F user='"$u"' -F password='"$RESTORE_PW"' -F db=restoredb -F "dump=@'"$f"'" "'"$base"'/restore.php")" = 302 ] && ! docker exec '"$adm"' test -e /tmp/pwned'
+    done
+    check "restore: no cookie is redirected to the login page" \
+        '[ "$(curl -s --max-time 30 -o /dev/null -w "%{http_code} %{redirect_url}" "'"$base"'/restore.php")" = "302 '"$base"'/" ]'
+    : > "$RT/anon.jar"
+    curl -s --max-time 30 -o /dev/null -c "$RT/anon.jar" "$base/"
+    check "restore: an Adminer session without a login is redirected" \
+        '[ "$(curl -s --max-time 30 -o /dev/null -b '"$RT"'/anon.jar -w "%{http_code}" "'"$base"'/restore.php")" = 302 ]'
+
+    adminer_login "$base" "$RT/my.jar" server "$MYIP" root
+    check "restore mysql: a logged-in session gets the form with a CSRF token" \
+        '[ -n "$(fresh_token '"$base"' '"$RT"'/my.jar mysql)" ]'
+    MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/ok-my.sql" "$MYTOK")"
+    check "restore mysql: a logged-in session restores a dump" 'printf "%s" "$out" | grep -q "Restore completed" && [ "$(my_count ok_my)" = 2 ]'
+
+    # (c) client-side commands in the dump do not run (the dump itself may fail or not).
+    MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+    docker exec "$adm" rm -f /tmp/pwned
+    restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/evil-my.sql" "$MYTOK" > /dev/null
+    check "restore mysql: \\! and system in the dump do not execute" '! docker exec '"$adm"' test -e /tmp/pwned'
+
+    # (d) CSRF: the POST needs Adminer's token.
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/csrf-my.sql" "")"
+    check "restore mysql: a POST without a CSRF token is refused" 'printf "%s" "$out" | grep -q "Invalid CSRF token" && [ -z "$(my_count csrf_my)" ]'
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/csrf-my.sql" "$MYTOK:x")"
+    check "restore mysql: a forged CSRF token is refused" 'printf "%s" "$out" | grep -q "Invalid CSRF token" && [ -z "$(my_count csrf_my)" ]'
+
+    # (e) the target has to be a server and user the session is logged in to.
+    MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 other restoredb "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore mysql: another user than the logged-in one is refused" 'printf "%s" "$out" | grep -q "No Adminer login" && [ -z "$(my_count csrf_my)" ]'
+    out="$(restore_post "$base" "$RT/my.jar" mysql 127.0.0.1 3306 root restoredb "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore mysql: another server than the logged-in one is refused" 'printf "%s" "$out" | grep -q "No Adminer login" && [ -z "$(my_count csrf_my)" ]'
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3307 root restoredb "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore mysql: another port than the logged-in one is refused" 'printf "%s" "$out" | grep -q "No Adminer login"'
+
+    # (f) a login that was only POSTed proves nothing: Adminer keeps the credentials in the session when the
+    # form is submitted and checks them when the redirect is followed. Such a session has to be treated as
+    # logged out (its CSRF token, the one on Adminer's login page, is valid for restore.php too).
+    docker exec "$adm" rm -f /tmp/pwned
+    adminer_login_pending "$base" "$RT/pend.jar" server "$MYIP" root
+    PENDTOK="$(curl -s --max-time 30 -b "$RT/pend.jar" "$base/" | sed -n "s/.*name='token' value='\([^']*\)'.*/\1/p" | head -1)"
+    check "restore mysql: a login that was posted but never completed is redirected" \
+        '[ -n "$PENDTOK" ] && [ "$(curl -s --max-time 30 -o /dev/null -b "$RT/pend.jar" -w "%{http_code}" "'"$base"'/restore.php")" = 302 ]'
+    out="$(restore_post "$base" "$RT/pend.jar" mysql "$MYIP" 3306 root restoredb "$RT/evil-my-table.sql" "$PENDTOK")"
+    check "restore mysql: a POST on a login that was never completed runs nothing" \
+        'printf "%s" "$out" | grep -q "HTTP 302" && [ -z "$(my_count evil_my)" ] && ! docker exec '"$adm"' test -e /tmp/pwned'
+    # A completed login for root does not cover a later POSTed (unverified) password for root.
+    cp "$RT/my.jar" "$RT/my-wrong.jar"
+    adminer_login_pending "$base" "$RT/my-wrong.jar" server "$MYIP" root wrong-pw
+    MYTOK="$(fresh_token "$base" "$RT/my-wrong.jar" mysql)"
+    out="$(RPW=wrong-pw restore_post "$base" "$RT/my-wrong.jar" mysql "$MYIP" 3306 root restoredb "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore mysql: a password Adminer never accepted for that login is refused" \
+        'printf "%s" "$out" | grep -q "No Adminer login" && [ -z "$(my_count csrf_my)" ]'
+
+    # (g) a database, user or host name is never an option: the old command line took the database name as a
+    # bare argument, so `--skip-sandbox` switched the sandbox off and `--local-infile=1` let the server read
+    # a local file.
+    docker exec "$MY" mysql -uroot -p"$RESTORE_PW" restoredb -e "create table lf (line text); set global local_infile=1" 2>/dev/null
+    printf 'LOAD DATA LOCAL INFILE '"'"'/etc/passwd'"'"' INTO TABLE restoredb.lf;\n' > "$RT/infile-my.sql"
+    for dbname in --skip-sandbox --local-infile=1 '--sandbox=0'; do
+        docker exec "$adm" rm -f /tmp/pwned
+        MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+        restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root "$dbname" "$RT/evil-my.sql" "$MYTOK" > /dev/null
+        check "restore mysql: database name $dbname does not switch the sandbox off" '! docker exec '"$adm"' test -e /tmp/pwned'
+        MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+        restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root "$dbname" "$RT/infile-my.sql" "$MYTOK" > /dev/null
+        check "restore mysql: database name $dbname does not let the server read a local file" '[ "$(my_count lf)" = 0 ]'
+    done
+    MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/infile-my.sql" "$MYTOK")"
+    check "restore mysql: LOAD DATA LOCAL INFILE in the dump is refused by the client" '[ "$(my_count lf)" = 0 ]'
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 --user=root restoredb "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore mysql: a user name starting with a dash is refused" 'printf "%s" "$out" | grep -q "must not start with a dash"'
+    out="$(restore_post "$base" "$RT/my.jar" mysql --host=x 3306 root restoredb "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore mysql: a host name starting with a dash is refused" 'printf "%s" "$out" | grep -q "must not start with a dash"'
+
+    # (h) the client commands the sandbox lets through. --sandbox refuses \! system source \. tee \T (and
+    # pager is ignored in batch mode); \e / edit are allowed by it and would start $EDITOR (vi in this image),
+    # so the pipeline's EDITOR and VISUAL are /bin/false.
+    docker exec "$adm" sh -c 'rm -f /tmp/pwned-*; printf "CREATE TABLE src_my (a int);\n" > /tmp/lwa-inc.sql'
+    for c in '\! echo x > /tmp/pwned-bang' 'system echo x > /tmp/pwned-system' '\T /tmp/pwned-tee-short' \
+             'tee /tmp/pwned-tee' 'pager cat > /tmp/pwned-pager' '\P cat > /tmp/pwned-p' \
+             'source /tmp/lwa-inc.sql' '\. /tmp/lwa-inc.sql'; do
+        printf 'select 1;\n%s\nselect 2;\n' "$c" > "$RT/cmd-my.sql"
+        MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+        restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/cmd-my.sql" "$MYTOK" > /dev/null
+    done
+    check "restore mysql: \\! system \\T tee pager \\P source and \\. in a dump do nothing" \
+        '! docker exec '"$adm"' sh -c "ls /tmp/pwned-* 2>/dev/null | grep -q ." && [ -z "$(my_count src_my)" ]'
+    for c in '\e' 'edit' '\edit'; do
+        printf 'select 1;\n%s\nselect 2;\n' "$c" > "$RT/cmd-my.sql"
+        MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+        out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/cmd-my.sql" "$MYTOK")"
+        check "restore mysql: $c in a dump starts /bin/false, not an editor" \
+            'printf "%s" "$out" | grep -q "/bin/false"'
+    done
+
+    # (i) the work files: a private 0700 directory while the client runs (the dump sleeps, and curl hangs
+    # up on the page after 3 s), nothing left behind when the client is done, failed, or the browser left.
+    printf 'select sleep(10);\n' > "$RT/sleep-my.sql"
+    MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+    ( RMAX=3; restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/sleep-my.sql" "$MYTOK" ) > /dev/null 2>&1 || true
+    check "restore mysql: the work directory and its files are private while the client runs" \
+        '[ "$(docker exec '"$adm"' sh -c "stat -c %a /tmp/restore-*; stat -c %a /tmp/restore-*/*" | sort -u | tr "\n" " ")" = "600 700 " ]'
+    check "restore mysql: nothing is left in /tmp once the client finished after the browser left" \
+        'restore_dirs_gone '"$adm"
+    MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root no_such_db "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore mysql: a failed restore leaves no work files" \
+        'printf "%s" "$out" | grep -q "Restore FAILED" && [ -z "$(docker exec '"$adm"' sh -c "ls -d /tmp/restore-* 2>/dev/null")" ]'
+
+
+    [ "$DRIVERS" = all ] || return 0
+    adminer_login "$base" "$RT/pg.jar" pgsql "$PGIP" postgres
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    check "restore pgsql: a logged-in session gets the form with a CSRF token" '[ -n "$PGTOK" ]'
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/ok-pg.sql.gz" "$PGTOK")"
+    check "restore pgsql: a logged-in session restores a pg_dump-style gzip dump" 'printf "%s" "$out" | grep -q "Restore completed" && [ "$(pg_count ok_pg)" = 2 ]'
+
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    docker exec "$adm" rm -f /tmp/pwned
+    restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/evil-pg.sql" "$PGTOK" > /dev/null
+    check "restore pgsql: \\! in the dump does not execute" '! docker exec '"$adm"' test -e /tmp/pwned'
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    docker exec "$adm" rm -f /tmp/pwned
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/evil-pg-table.sql" "$PGTOK")"
+    check "restore pgsql: a dump with a backslash command is refused as a whole" \
+        'printf "%s" "$out" | grep -q "Restore FAILED" && [ -z "$(pg_count evil_pg)" ] && ! docker exec '"$adm"' test -e /tmp/pwned'
+
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/csrf-pg.sql" "")"
+    check "restore pgsql: a POST without a CSRF token is refused" 'printf "%s" "$out" | grep -q "Invalid CSRF token" && [ -z "$(pg_count csrf_pg)" ]'
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 other restoredb "$RT/csrf-pg.sql" "$PGTOK")"
+    check "restore pgsql: another user than the logged-in one is refused" 'printf "%s" "$out" | grep -q "No Adminer login" && [ -z "$(pg_count csrf_pg)" ]'
+    out="$(restore_post "$base" "$RT/pg.jar" mysql "$MYIP" 3306 root restoredb "$RT/csrf-my.sql" "$PGTOK")"
+    check "restore: a pgsql login does not authorize a mysql target" 'printf "%s" "$out" | grep -q "No Adminer login"'
+
+    # A connection string in the database name must stay a database name: it used to reach psql as
+    # --dbname=, where libpq reads host=... (another server) and sslkeylogfile=<path> (appends to any
+    # file www-data can write, /app/*.php included).
+    for dbname in "host=$MYIP port=3306 dbname=restoredb sslkeylogfile=/app/x.php" \
+                  "postgresql://$MYIP:3306/restoredb?sslkeylogfile=/app/x.php" "--help"; do
+        PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+        out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres "$dbname" "$RT/csrf-pg.sql" "$PGTOK")"
+        check "restore pgsql: database name $dbname is not a connection string" \
+            '! printf "%s" "$out" | grep -q "port 3306" && ! printf "%s" "$out" | grep -q "Restore completed" && ! docker exec '"$adm"' test -e /app/x.php'
+    done
+    # psql reads ~/.psqlrc before anything else unless it is told not to.
+    whome="$(docker exec "$adm" awk -F: '$1 == "www-data" { print $6 }' /etc/passwd)"
+    docker exec "$adm" rm -f /tmp/pwned
+    docker exec "$adm" sh -c 'mkdir -p "$1" && printf "%s\n" "\\! echo x > /tmp/pwned" > "$1/.psqlrc"' sh "$whome"
+    printf 'SELECT 1;\n' > "$RT/select1.sql"
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/select1.sql" "$PGTOK")"
+    check "restore pgsql: a psqlrc in the home directory does not run" \
+        'printf "%s" "$out" | grep -q "Restore completed" && ! docker exec '"$adm"' test -e /tmp/pwned'
+    docker exec "$adm" rm -f "$whome/.psqlrc"
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres no_such_db "$RT/csrf-pg.sql" "$PGTOK")"
+    check "restore pgsql: a failed restore leaves no work files" \
+        'printf "%s" "$out" | grep -q "Restore FAILED" && [ -z "$(docker exec '"$adm"' sh -c "ls -d /tmp/restore-* 2>/dev/null")" ]'
+}
+
+# Failed logins at restore.php are counted per client address: 10 in 30 minutes block the address.
+# shellcheck disable=SC2034 # code, tries and out are read by the evals in check()
+test_restore_throttle() {
+    adm="$RESTORE_ADM"; base="$RESTORE_BASE"
+    docker exec "$adm" rm -f /tmp/adminer-restore-throttle
+    code=""; tries=0
+    for tries in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+        out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 other restoredb "$RT/csrf-my.sql" "$MYTOK")"
+        case "$out" in *"HTTP 429"*) code=429; break ;; esac
+    done
+    check "restore: the 11th failed login in a row is answered 429" '[ "$code" = 429 ] && [ "$tries" = 11 ]'
+    MYTOK="$(fresh_token "$base" "$RT/my.jar" mysql)"
+    out="$(restore_post "$base" "$RT/my.jar" mysql "$MYIP" 3306 root restoredb "$RT/csrf-my.sql" "$MYTOK")"
+    check "restore: a blocked address is refused even with a good login" 'printf "%s" "$out" | grep -q "HTTP 429" && [ -z "$(my_count csrf_my)" ]'
+    docker exec "$adm" rm -f /tmp/adminer-restore-throttle
+}
 
 test_standalone() {
     image="$1"
@@ -149,6 +412,8 @@ test_standalone() {
     check_clients "$name"
     check_drivers "$base/"
     check_runtime "$name"
+    test_restore "$name" "$base"
+    test_restore_throttle
 }
 
 test_nginx() {
@@ -170,6 +435,8 @@ test_nginx() {
     check_clients "$name"
     check_drivers "$base/"
     check_runtime "$name"
+    test_restore "$name" "$base"
+    test_restore_throttle
 }
 
 test_fpm() {
