@@ -5,8 +5,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-  schedule:
-    - cron: "40 3 * * 1" # weekly rebuild: fresh base layers + package updates
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -108,5 +106,5 @@ jobs:
     with:
       image: adminer
       # Docker Hub caps this at 100 characters.
-      short-description: "Adminer 6 with every database driver it supports, native parallel dumps and fast restore."
+      short-description: "DEPRECATED: use lotuswebagency/adminer. Adminer 6 with every driver and native dumps."
     secrets: inherit
