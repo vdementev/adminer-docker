@@ -1,5 +1,14 @@
 # Support and lifecycle
 
+**This image is deprecated.** It is replaced by
+[`lotuswebagency/adminer`](https://hub.docker.com/r/lotuswebagency/adminer)
+([source](https://github.com/LotusWebAgency/docker-images-adminer)). The December
+2026 build is the last one. Every tag below stays pullable, but none of them
+gets another rebuild: no base-image patches, no package updates, no upstream
+releases. Move to the successor's tag of the same name; the legacy `mysql-*` tags have no successor. The
+[migration notes](https://github.com/LotusWebAgency/docker-images-adminer#migrating-from-dementevadminer)
+list what differs.
+
 ## Tags
 
 Three flavors of the same Adminer build, each in two driver sets: every
@@ -27,18 +36,12 @@ and least portable piece of the image.
 `mysql-nginx`, `mysql-standalone` and `mysql-fpm` date from when these images
 carried only the MySQL build of Adminer. They now point at exactly the same
 digests as the unprefixed tags, with every driver, and are kept so nothing
-breaks. They will stop being published once they stop being pulled; move to
+breaks. They are not carried over to the successor; move to
 `nginx`, `standalone` or `fpm`, or to `mysql-only-*` if MySQL is all you need.
 
 ## What "supported" means
 
-`latest` and the flavor tags are rebuilt on every merge and weekly (Monday,
-~03:40 UTC), which is what picks up base-image and PHP security updates. Older
-Adminer version tags stay pullable but are frozen — no rebuilds.
-
-Adminer itself is vendored into the image rather than pulled at build time, so
-an Adminer release is a commit here (the app plus the compiled driver plugins),
-reviewed and merged like any other change.
+Nothing is supported here any more. The tags are kept pullable so existing deployments keep working, with the CVE and base-image state of the final build. Fixes, new upstream versions and support go to the successor.
 
 ## Pinning
 
@@ -58,15 +61,10 @@ a substitute for not publishing it.
 
 ## Patch cadence
 
-| Trigger | What happens |
-|---|---|
-| Merge to `main` | All three flavors build, each runs its own suite from `tests.sh`, Trivy gate, publish, sign |
-| Weekly cron | Same pipeline, no source change — picks up base-image and package updates |
-| Fixable CRITICAL/HIGH CVE | The build fails and nothing is published until it is fixed or explicitly accepted in `.trivyignore` |
-| Adminer release | A version-bump commit replacing the vendored app and driver plugins |
+None. The December 2026 build is the last one, and the weekly rebuild is removed.
 
 ## Getting help
 
-Open an issue at
-[github.com/vdementev/adminer-docker/issues](https://github.com/vdementev/adminer-docker/issues).
-Security reports go through [SECURITY.md](SECURITY.md) instead.
+Support and issues go to the successor:
+[github.com/LotusWebAgency/docker-images-adminer/issues](https://github.com/LotusWebAgency/docker-images-adminer/issues).
+Security reports go through [SECURITY.md](SECURITY.md).
